@@ -310,70 +310,11 @@ static inline void nvmtl_resref(id o, int d) {
                  nvmtl_res2_note_use(t); }
     else if (v == 0 && __atomic_load_n(&t->_wantOn, __ATOMIC_ACQUIRE)) nvmtl_res2_kick(1);
 }
-// RESSET-GUARD-BEGIN
-// Field diagnostic for the -[NVMTLResSet addObject:] crash (objc_msgSend under -[__NSSetM member:], 31 batches): the set
-// hashes the argument, so a freed or junk argument faults there. Before the first hash of an object this set has not seen
-// lately, the argument must look like a live object: aligned, a heap block (or an image's static object), and its class
-// pointer must be a registered class (or a metaclass). A failing argument is logged once per call site and NOT added (the
-// draw goes on without the extra retain). A live argument has its class name logged the first time that class is seen, so
-// uploads name the object. The checks cannot see a freed block whose memory is intact (malloc still reports it); they
-// catch the scribbled or unmapped ones. The caller is the return address, reported as the nearest symbol.
-// Takes the raw pointer: an id parameter would be retained by ARC before the checks run, which faults on the very
-// objects being tested for.
-// The class test is a pointer compare against the runtime's own class list (objc_getClassList, plus each class's metaclass),
-// never a dereference of the candidate and never dladdr: dladdr does not answer for every real class address (the oracle
-// on a Rosetta x86_64 build refused NSObject), and a guard that refuses live objects would break every draw. A class not
-// in the list is looked for again once (the list is rebuilt) before the argument is refused, so a class registered after
-// the first build is accepted.
-static os_unfair_lock gClsLk = OS_UNFAIR_LOCK_INIT;
-static uintptr_t *gClsList; static unsigned gClsN;
-static int nvmtl_cls_cmp(const void *a, const void *b) { uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b; return x < y ? -1 : x > y; }
-static BOOL nvmtl_cls_find(uintptr_t cp) {
-    os_unfair_lock_lock(&gClsLk);
-    BOOL f = gClsList && bsearch(&cp, gClsList, gClsN, sizeof(uintptr_t), nvmtl_cls_cmp) != NULL;
-    os_unfair_lock_unlock(&gClsLk); return f;
-}
-static void nvmtl_cls_rebuild(void) {
-    int n = objc_getClassList(NULL, 0); if (n <= 0) return;
-    int cap = n + 256;
-    uintptr_t *raw = malloc(sizeof(uintptr_t) * cap), *all = malloc(sizeof(uintptr_t) * cap * 2);
-    if (!raw || !all) { free(raw); free(all); return; }
-    n = objc_getClassList((__unsafe_unretained Class *)(void *)raw, cap); if (n > cap) n = cap;
-    unsigned m = 0;
-    for (int i = 0; i < n; i++) { all[m++] = raw[i]; all[m++] = (uintptr_t)(__bridge void *)object_getClass((__bridge id)(void *)raw[i]); }
-    qsort(all, m, sizeof(uintptr_t), nvmtl_cls_cmp);
-    os_unfair_lock_lock(&gClsLk); uintptr_t *old = gClsList; gClsList = all; gClsN = m; os_unfair_lock_unlock(&gClsLk);
-    free(old); free(raw);
-}
-static BOOL nvmtl_cls_known(uintptr_t cp) { if (nvmtl_cls_find(cp)) return YES; nvmtl_cls_rebuild(); return nvmtl_cls_find(cp); }
-static BOOL nvmtl_resset_arg_ok(const void *op, void *ret) {
-    const uintptr_t p = (uintptr_t)op;
-    const char *why = NULL; uintptr_t cp = 0;
-    if ((p & 1) || (p >> 63)) return YES;                       // tagged pointer: no heap block, always a live value
-    // objects and class objects are only guaranteed 8-byte aligned (a class at an address that is 8 mod 16 is real)
-    if (p & 7) why = "misaligned";
-    else if (!malloc_zone_from_ptr((void *)p) && !malloc_size((const void *)p)) {
-        Dl_info di; if (!dladdr((const void *)p, &di)) why = "not a heap block";
-    }
-    if (!why) {
-        static _Atomic(uintptr_t) seen[256]; static _Atomic int named;
-        cp = (uintptr_t)(__bridge void *)object_getClass((__bridge id)op);
-        if (atomic_load_explicit(&seen[(cp >> 4) & 255], memory_order_relaxed) == cp && cp) return YES;
-        if ((cp & 7) || !cp || !nvmtl_cls_known(cp)) why = "class pointer is not a class";
-        else {
-            atomic_store_explicit(&seen[(cp >> 4) & 255], cp, memory_order_relaxed);
-            if (atomic_fetch_add(&named, 1) < 64) nvlog("resset: first %s added (%p)", class_getName((__bridge Class)(void *)cp), (void *)p);
-            return YES;
-        }
-    }
-    static _Atomic int said;
-    if (atomic_fetch_add(&said, 1) < 32) {
-        Dl_info ri = {0}; dladdr(ret, &ri);
-        nvlog("resset: freed arg %p (%s) from %s+%lu proc %s pid %d - not added", (void *)p, why, ri.dli_sname ?: "?",
-              ri.dli_saddr ? (unsigned long)((char *)ret - (char *)ri.dli_saddr) : 0UL, getprogname(), (int)getpid());
-    }
-    return NO;
-}
+// A resource set can be inserted into on any encoder thread. It must not inspect the object or enumerate the
+// process's classes: class enumeration can realize availability-gated Swift metadata the application never touches
+// (Ghostty's macOS 26 SwiftUI.Glass types on macOS 15), killing a process that was valid until the scan. Resource
+// validity is owned by the command buffer lifetime rules; the identity-hashed set below never sends hash/isEqual:
+// to its members.
 // A Metal object is equal only to itself, so the set hashes and compares pointers: NSMutableSet sends -hash and
 // -isEqual: to every object it probes, two message sends per lookup on every bind of every draw (addObject: was the
 // top plugin leaf on a game's render-encoding threads). CFRetain/CFRelease keep the set's ownership unchanged.
@@ -399,16 +340,6 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
 // vertex, index and uniform buffers for every draw), and a hit skips the set's hash lookup.
 - (void)addObject:(__unsafe_unretained id)o { if (!o) return; const void *p = (__bridge const void *)o; os_unfair_lock_lock(&_lk);
     for (unsigned k = 0; k < 8; k++) if (_mru[k] == p) { os_unfair_lock_unlock(&_lk); return; }
-    // Not one of the recent members: check the argument before it is hashed, outside the lock (see the guard above).
-    os_unfair_lock_unlock(&_lk);
-    if (!nvmtl_resset_arg_ok(p, __builtin_return_address(0))) return;
-    os_unfair_lock_lock(&_lk);
-    // A malloc_size() test used to sit here, meant to catch a freed resource before -member: calls
-    // -hash on it. It cannot: a freed object's block normally stays a valid block in the default zone,
-    // so malloc_size returns its old size and the test passes - while a tagged pointer, or any object
-    // outside the default zone, reads 0 and a LIVE resource would be dropped untracked, manufacturing
-    // the very use-after-free the test existed to prevent. A zone lookup under the hottest lock in the
-    // driver, that both misses the bug and invents one, is worse than no test.
     id member = [_s member:o]; BOOL had = member != nil;
     if (!had) { [_s addObject:o]; member = o; }
     // An equal object need not be the object retained by NSMutableSet. Cache only the retained member's address.
@@ -442,8 +373,6 @@ static NSMutableSet *nvmtl_identity_set(NSUInteger cap) {
     return taken; }
 - (void)dealloc { for (id o in _s) nvmtl_resref(o, -1); }
 @end
-// RESSET-GUARD-END
-
 static BOOL nvmtl_purge_eligible(NVMTLTexture *t) {
     return !t->_parent && !t->_viewParent && !t->_backBuf && !t->_heap && !t->_subHeap && !t->_surf && !t->_vramOn && !t->_ownView
         && !t->_shareable && !t->_resid && !__atomic_load_n(&t->_nviews, __ATOMIC_ACQUIRE) && t->_i.img && !t->_i.placed

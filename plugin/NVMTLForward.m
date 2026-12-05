@@ -5,6 +5,7 @@
  */
 
 #include <unistd.h>
+#include <mach-o/dyld.h>
 
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -103,17 +104,28 @@ static void nvfwd_build_index(void)
     gIndexBuilt = 1;
     int nclass = 0, nproto = 0;
 
-    unsigned n = 0;
-    Class *all = objc_copyClassList(&n);
-    for (unsigned i = 0; i < n; i++) {
-        const char *cn = class_getName(all[i]);
-        if (!cn) continue;
-        if (strncmp(cn, "MTL", 3) && strncmp(cn, "AGX", 3) && strncmp(cn, "AMD", 3) &&
-            strncmp(cn, "IOAccel", 7) && strncmp(cn, "CA", 2) && strncmp(cn, "Apple", 5)) continue;
-        nvfwd_index_class(all[i]);
-        nclass++;
+    // Never enumerate the process's class list: the scan itself can realize availability-gated Swift metadata the
+    // application never touches (Ghostty's macOS 26 SwiftUI.Glass types on macOS 15), killing a valid process. Ask only
+    // for classes in system images; they are part of the running OS and are safe to realize. That still reaches the
+    // Metal framework and the AGX/AMD/IOAccelerator implementation classes this index exists for, without looking at
+    // one application class.
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *im = _dyld_get_image_name(i);
+        if (!im || (strncmp(im, "/System/Library/", 16) && strncmp(im, "/usr/lib/", 9))) continue;
+        unsigned n = 0;
+        const char **names = objc_copyClassNamesForImage(im, &n);
+        for (unsigned j = 0; j < n; j++) {
+            const char *cn = names[j];
+            if (!cn) continue;
+            if (strncmp(cn, "MTL", 3) && strncmp(cn, "AGX", 3) && strncmp(cn, "AMD", 3) &&
+                strncmp(cn, "IOAccel", 7) && strncmp(cn, "CA", 2) && strncmp(cn, "Apple", 5)) continue;
+            Class c = objc_lookUpClass(cn);
+            if (!c) continue;
+            nvfwd_index_class(c);
+            nclass++;
+        }
+        free((void *)names);
     }
-    free(all);
 
     unsigned np = 0;
     Protocol *__unsafe_unretained *ps = objc_copyProtocolList(&np);
